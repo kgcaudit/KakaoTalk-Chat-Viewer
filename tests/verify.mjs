@@ -780,6 +780,60 @@ check('download filenames stay safe', await app.evaluate(() =>
   await pc.close();
 }
 
+// --- photos the export never names, matched by the minute they arrived ---
+// The PC export writes only 사진 on the line; the file beside it is called
+// 20261127_182659_441.png. There is no name to match, so the time does it.
+{
+  const { context: stamped, page: dated } = await freshPage();
+  const MP4 = Buffer.from('00000018667479706d703432000000006d70343269736f6d', 'hex');
+  const script = ['하플릭스 카카오톡 대화', '저장한 날짜 : 2026-12-07 09:45:00', '',
+    '--------------- 2026년 11월 27일 금요일 ---------------',
+    '[홍길동] [오후 6:26] 사진',          // two files share this minute
+    '[김철수] [오후 6:26] 사진',
+    '[홍길동] [오후 6:30] 잘 받았습니다',
+    '[김철수] [오후 7:09] 동영상',        // the video, not either photo
+    '[홍길동] [오후 8:00] 사진',          // saved at 19:59:59, a minute before the line
+    '--------------- 2026년 11월 28일 토요일 ---------------',
+    '[김철수] [오전 9:12] 사진',          // nothing was saved then
+    ''].join('\n');
+  await dated.setInputFiles('#txt', { name: 'pc.zip', mimeType: 'application/zip', buffer: zip([
+    ['내보내기/Talk_2026.12.7 09_45-1.txt', script],
+    ['내보내기/20261127_182659_441.png', PNG],
+    ['내보내기/20261127_182612_442.png', PNG],
+    ['내보내기/20261127_190901_443.mp4', MP4],
+    ['내보내기/20261127_195959_444.png', PNG],
+  ]) });
+  await dated.waitForFunction(() => $('review').open, null, { timeout: 60000 });
+  await dated.click('#save');
+  await dated.waitForFunction(() => !$('review').open, null, { timeout: 60000 });
+  await dated.waitForTimeout(500);
+
+  const matched = await dated.evaluate(() => state.messages.filter(m => !m.system)
+    .flatMap(m => attachmentRefs(m).map(ref => {
+      const file = resolveAttachment(ref);
+      return `${m.time} ${ref.kind}→${file ? file.name : '없음'}`;
+    })).join(' | '));
+  check('a photo with no name in the text is linked by its minute',
+    matched === ['오후 6:26 사진→20261127_182612_442.png', '오후 6:26 사진→20261127_182659_441.png',
+                 '오후 7:09 동영상→20261127_190901_443.mp4', '오후 8:00 사진→20261127_195959_444.png',
+                 '오전 9:12 사진→없음'].join(' | '), matched);
+  check('the linked photos and the video are drawn in the conversation',
+    await dated.evaluate(() => document.querySelectorAll('#messages img').length) === 3
+      && await dated.evaluate(() => document.querySelectorAll('#messages video').length) === 1);
+
+  // A choice made by hand still wins, and frees the file it replaced.
+  await dated.evaluate(() => {
+    const ref = attachmentRefs(state.messages.find(m => m.time === '오전 9:12'))[0];
+    state.attachmentLinks[ref.key] = '20261127_182659_441.png';
+  });
+  const byHand = await dated.evaluate(() => state.messages.filter(m => !m.system)
+    .flatMap(m => attachmentRefs(m).map(ref => `${m.time}→${resolveAttachment(ref)?.name || '없음'}`)).join(' | '));
+  check('a link made by hand outranks the one found by time',
+    byHand.includes('오전 9:12→20261127_182659_441.png')
+      && byHand.includes('오후 6:26→20261127_182612_442.png'), byHand);
+  await stamped.close();
+}
+
 check('no page or console errors anywhere', errors.length === 0, errors.join(' | '));
 check('nothing at all left the origin', offSite.length === 0, offSite.join(', '));
 
