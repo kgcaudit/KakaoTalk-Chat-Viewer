@@ -21,7 +21,9 @@ const check = (name, ok, detail = '') => {
 };
 
 // --- a minimal deflate ZIP writer, so the suite carries its own fixtures ---
-function zip(entries) {
+// `zip64` writes the same archive the way a tool does once it outgrows the 32-bit
+// fields: sentinels in the file list and the real numbers in a ZIP64 end record.
+function zip(entries, { zip64 = false } = {}) {
   const locals = [], central = [];
   let offset = 0;
   for (const [name, content] of entries) {
@@ -38,22 +40,44 @@ function zip(entries) {
     head.writeUInt16LE(nameBytes.length, 26);
     locals.push(head, nameBytes, packed);
 
+    const extra = Buffer.alloc(zip64 ? 28 : 0);
+    if (zip64) {
+      extra.writeUInt16LE(1, 0); extra.writeUInt16LE(24, 2);
+      extra.writeBigUInt64LE(BigInt(body.length), 4);
+      extra.writeBigUInt64LE(BigInt(packed.length), 12);
+      extra.writeBigUInt64LE(BigInt(offset), 20);
+    }
     const dir = Buffer.alloc(46);
     dir.writeUInt32LE(0x02014b50, 0);
     dir.writeUInt16LE(20, 4); dir.writeUInt16LE(20, 6); dir.writeUInt16LE(0x800, 8); dir.writeUInt16LE(8, 10);
     dir.writeUInt32LE(crc32(body) >>> 0, 16);
-    dir.writeUInt32LE(packed.length, 20); dir.writeUInt32LE(body.length, 24);
-    dir.writeUInt16LE(nameBytes.length, 28);
-    dir.writeUInt32LE(offset, 42);
-    central.push(dir, nameBytes);
+    dir.writeUInt32LE(zip64 ? 0xffffffff : packed.length, 20);
+    dir.writeUInt32LE(zip64 ? 0xffffffff : body.length, 24);
+    dir.writeUInt16LE(nameBytes.length, 28); dir.writeUInt16LE(extra.length, 30);
+    dir.writeUInt32LE(zip64 ? 0xffffffff : offset, 42);
+    central.push(dir, nameBytes, extra);
     offset += head.length + nameBytes.length + packed.length;
   }
   const dirBytes = Buffer.concat(central);
+  const tail = [];
+  if (zip64) {
+    const record = Buffer.alloc(56);
+    record.writeUInt32LE(0x06064b50, 0); record.writeBigUInt64LE(44n, 4);
+    record.writeUInt16LE(45, 12); record.writeUInt16LE(45, 14);
+    record.writeBigUInt64LE(BigInt(entries.length), 24); record.writeBigUInt64LE(BigInt(entries.length), 32);
+    record.writeBigUInt64LE(BigInt(dirBytes.length), 40); record.writeBigUInt64LE(BigInt(offset), 48);
+    const locator = Buffer.alloc(20);
+    locator.writeUInt32LE(0x07064b50, 0);
+    locator.writeBigUInt64LE(BigInt(offset + dirBytes.length), 8);
+    locator.writeUInt32LE(1, 16);
+    tail.push(record, locator);
+  }
   const end = Buffer.alloc(22);
   end.writeUInt32LE(0x06054b50, 0);
-  end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10);
-  end.writeUInt32LE(dirBytes.length, 12); end.writeUInt32LE(offset, 16);
-  return Buffer.concat([Buffer.concat(locals), dirBytes, end]);
+  end.writeUInt16LE(zip64 ? 0xffff : entries.length, 8); end.writeUInt16LE(zip64 ? 0xffff : entries.length, 10);
+  end.writeUInt32LE(zip64 ? 0xffffffff : dirBytes.length, 12);
+  end.writeUInt32LE(zip64 ? 0xffffffff : offset, 16);
+  return Buffer.concat([Buffer.concat(locals), dirBytes, ...tail, end]);
 }
 
 // A solid PNG of any shape, so the layout checks can see a real aspect ratio.
@@ -151,7 +175,9 @@ const server = http.createServer((req, res) => {
 await new Promise(r => server.listen(0, r));
 const origin = `http://127.0.0.1:${server.address().port}`;
 
-const browser = await chromium.launch();
+// CI installs the pinned Playwright build; a machine that already has a different one
+// can point at it instead of downloading a second copy.
+const browser = await chromium.launch(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {});
 const ctx = await browser.newContext({ viewport: { width: 1280, height: 850 }, acceptDownloads: true });
 const errors = [];
 const offSite = [];
@@ -688,6 +714,41 @@ check('download filenames stay safe', await app.evaluate(() =>
   check('what the downloaded viewer holds survives a reload',
     await offline.evaluate(() => library.rooms.length) === 1);
   await portable.close();
+}
+
+// --- archives the old ceilings turned away ---
+// The reader used to load the whole file into memory, so it refused anything over 512MB
+// unpacked, more than 10,000 files, or a ZIP64 archive at all. It now reads in slices and
+// the only size that stops an import is the one the device reports.
+{
+  const quiet = chatText(60, { title: '큰방' });
+  const cases = [
+    ['an archive that unpacks past the old 512MB ceiling',
+     zip([['c/KakaoTalkChats.txt', quiet.text], ['c/big.bin', Buffer.alloc(520 * 1024 * 1024)]]), 1],
+    ['an archive with more files than the old 10,000 limit',
+     zip([['c/KakaoTalkChats.txt', quiet.text],
+          ...Array.from({ length: 10500 }, (_, i) => [`c/f${i}.bin`, Buffer.from(`file ${i}`)])]), 10500],
+    ['a ZIP64 archive',
+     zip([['c/KakaoTalkChats.txt', quiet.text], ['c/one.bin', Buffer.from('zip64 payload')]], { zip64: true }), 1],
+  ];
+  for (const [what, archive, attachments] of cases) {
+    const { context: wide, page: big } = await freshPage();
+    await big.setInputFiles('#txt', { name: 'big.zip', mimeType: 'application/zip', buffer: archive });
+    await big.waitForFunction(() => $('review').open, null, { timeout: 180000 });
+    await big.click('#save');
+    await big.waitForFunction(() => !$('review').open, null, { timeout: 180000 });
+    await big.waitForTimeout(400);
+    const held = await big.evaluate(() => ({
+      rooms: library.rooms.length,
+      messages: library.rooms[0]?.messages.length ?? 0,
+      files: library.rooms[0]?.files.length ?? 0,
+      bytes: library.rooms[0]?.files.reduce((n, f) => n + f.size, 0) ?? 0,
+    }));
+    check(`${what} opens`,
+      held.rooms === 1 && held.messages === 60 && held.files === attachments,
+      `${held.messages} messages, ${held.files} files, ${(held.bytes / 1048576).toFixed(0)}MB`);
+    await wide.close();
+  }
 }
 
 check('no page or console errors anywhere', errors.length === 0, errors.join(' | '));
