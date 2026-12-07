@@ -751,6 +751,35 @@ check('download filenames stay safe', await app.evaluate(() =>
   }
 }
 
+// --- the PC export names its conversation Talk_... ---
+// A folder holding that file and a note of the user's own used to look like two
+// conversations in one folder, which the reader refuses.
+{
+  const { context: pc, page: desk } = await freshPage();
+  const room = chatText(80, { title: '피시방' });
+  await desk.setInputFiles('#txt', { name: 'pc.zip', mimeType: 'application/zip', buffer: zip([
+    ['내보내기/Talk_2024.1.1 19_00-1.txt', room.text],
+    ['내보내기/메모.txt', Buffer.from('이건 대화가 아니라 첨부물입니다', 'utf8')],
+    ['내보내기/photo_00000.jpg', PNG],
+  ]) });
+  await desk.waitForFunction(() => $('review').open, null, { timeout: 60000 });
+  const summary = await desk.textContent('#summary');
+  await desk.click('#save');
+  await desk.waitForFunction(() => !$('review').open, null, { timeout: 60000 });
+  await desk.waitForTimeout(400);
+  const held = await desk.evaluate(() => ({
+    rooms: library.rooms.length,
+    title: library.rooms[0]?.title,
+    messages: library.rooms[0]?.messages.length ?? 0,
+    files: (library.rooms[0]?.files ?? []).map(f => f.name).sort().join(','),
+  }));
+  check('a Talk_... export is the conversation, not a second one',
+    held.rooms === 1 && held.messages === 80, `${summary} → ${held.messages} messages in ${held.rooms} room(s)`);
+  check('the other TXT in that folder is kept as an attachment',
+    held.files === 'photo_00000.jpg,메모.txt', held.files);
+  await pc.close();
+}
+
 check('no page or console errors anywhere', errors.length === 0, errors.join(' | '));
 check('nothing at all left the origin', offSite.length === 0, offSite.join(', '));
 
